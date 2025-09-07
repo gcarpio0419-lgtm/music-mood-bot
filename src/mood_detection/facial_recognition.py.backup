@@ -1,0 +1,317 @@
+import cv2
+import mediapipe as mp
+import numpy as np
+import time
+from collections import deque, Counter
+
+class FacialMoodDetector:
+    def __init__(self):
+        # Initialize MediaPipe Face Mesh
+        self.mp_face_mesh = mp.solutions.face_mesh
+        self.mp_drawing = mp.solutions.drawing_utils
+        self.face_mesh = self.mp_face_mesh.FaceMesh(
+            static_image_mode=False,
+            max_num_faces=1,
+            refine_landmarks=True,
+            min_detection_confidence=0.7,
+            min_tracking_confidence=0.5
+        )
+        
+        # Key facial landmark indices for emotion detection
+        self.landmark_indices = {
+            'left_eye': [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+            'right_eye': [362, 382, 381, 380, 374, 373, 390, 249, 263, 466, 388, 387, 386, 385, 384, 398],
+            'mouth': [78, 95, 88, 178, 87, 14, 317, 402, 318, 324, 308, 415, 310, 311, 312, 13, 82, 81, 80, 61],
+            'eyebrows': [70, 63, 105, 66, 107, 55, 65, 52, 53, 46, 35, 31, 228, 229, 230, 231, 232, 233, 244, 245, 122, 6, 202, 214, 234],
+            'nose': [1, 2, 5, 4, 6, 19, 20, 94, 125, 141, 235, 236, 3, 51, 48, 115, 131, 134, 102, 49, 220, 305, 290, 331, 344, 440, 372, 345, 346, 347, 348, 349, 350, 451, 452, 453, 464, 435, 410, 454]
+        }
+        
+        # For smoothing mood detection over time
+        self.mood_history = deque(maxlen=30)  # Last 30 frames
+        self.last_stable_mood = 'neutral'
+        
+        # Calibration values (will be set during calibration)
+        self.neutral_ratios = None
+        self.calibrated = False
+        
+    def get_facial_landmarks(self, image):
+        """Extract facial landmarks from image"""
+        rgb_image = cv2.cvtColor(image, cv2.COLOR_BGR2RGB)
+        results = self.mp_face_mesh.process(rgb_image)
+        
+        if results.multi_face_landmarks:
+            face_landmarks = results.multi_face_landmarks[0]
+            h, w = image.shape[:2]
+            
+            # Convert normalized coordinates to pixel coordinates
+            landmarks = []
+            for landmark in face_landmarks.landmark:
+                x = int(landmark.x * w)
+                y = int(landmark.y * h)
+                landmarks.append((x, y))
+            
+            return landmarks
+        return None
+    
+    def calculate_facial_ratios(self, landmarks):
+        """Calculate facial feature ratios for emotion detection"""
+        if not landmarks:
+            return None
+            
+        # Eye Aspect Ratio (EAR) - measures eye openness
+        def eye_aspect_ratio(eye_landmarks):
+            # Vertical eye distances
+            A = np.linalg.norm(np.array(landmarks[eye_landmarks[1]]) - np.array(landmarks[eye_landmarks[5]]))
+            B = np.linalg.norm(np.array(landmarks[eye_landmarks[2]]) - np.array(landmarks[eye_landmarks[4]]))
+            # Horizontal eye distance
+            C = np.linalg.norm(np.array(landmarks[eye_landmarks[0]]) - np.array(landmarks[eye_landmarks[3]]))
+            
+            ear = (A + B) / (2.0 * C)
+            return ear
+        
+        # Mouth Aspect Ratio (MAR) - measures mouth openness/shape
+        def mouth_aspect_ratio():
+            # Get mouth landmarks
+            mouth_landmarks = [landmarks[i] for i in self.landmark_indices['mouth'][:8]]
+            
+            # Vertical mouth distances
+            A = np.linalg.norm(np.array(mouth_landmarks[1]) - np.array(mouth_landmarks[7]))
+            B = np.linalg.norm(np.array(mouth_landmarks[2]) - np.array(mouth_landmarks[6]))
+            C = np.linalg.norm(np.array(mouth_landmarks[3]) - np.array(mouth_landmarks[5]))
+            
+            # Horizontal mouth distance
+            D = np.linalg.norm(np.array(mouth_landmarks[0]) - np.array(mouth_landmarks[4]))
+            
+            mar = (A + B + C) / (3.0 * D)
+            return mar
+        
+        # Eyebrow position relative to eyes
+        def eyebrow_position():
+            left_eyebrow_y = np.mean([landmarks[i][1] for i in self.landmark_indices['eyebrows'][:6]])
+            right_eyebrow_y = np.mean([landmarks[i][1] for i in self.landmark_indices['eyebrows'][6:12]])
+            left_eye_y = np.mean([landmarks[i][1] for i in self.landmark_indices['left_eye'][:4]])
+            right_eye_y = np.mean([landmarks[i][1] for i in self.landmark_indices['right_eye'][:4]])
+            
+            eyebrow_distance = ((left_eye_y - left_eyebrow_y) + (right_eye_y - right_eyebrow_y)) / 2
+            return eyebrow_distance
+        
+        try:
+            left_ear = eye_aspect_ratio(self.landmark_indices['left_eye'][:6])
+            right_ear = eye_aspect_ratio(self.landmark_indices['right_eye'][:6])
+            avg_ear = (left_ear + right_ear) / 2
+            
+            mar = mouth_aspect_ratio()
+            eyebrow_dist = eyebrow_position()
+            
+            return {
+                'eye_aspect_ratio': avg_ear,
+                'mouth_aspect_ratio': mar,
+                'eyebrow_distance': eyebrow_dist
+            }
+        except:
+            return None
+    
+    def calibrate_neutral_face(self, duration=5):
+        """Calibrate the system by recording neutral face for a few seconds"""
+        print(f"🎯 Calibration: Please maintain a neutral expression for {duration} seconds...")
+        print("Look directly at the camera with a relaxed face.")
+        
+        cap = cv2.VideoCapture(0)
+        calibration_data = []
+        start_time = time.time()
+        
+        while time.time() - start_time < duration:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+                
+            # Flip frame horizontally (mirror effect)
+            frame = cv2.flip(frame, 1)
+            
+            landmarks = self.get_facial_landmarks(frame)
+            if landmarks:
+                ratios = self.calculate_facial_ratios(landmarks)
+                if ratios:
+                    calibration_data.append(ratios)
+            
+            # Show countdown
+            remaining = int(duration - (time.time() - start_time))
+            cv2.putText(frame, f"Calibrating... {remaining}s", (50, 50), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2)
+            
+            cv2.imshow('Calibration', frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+        
+        cap.release()
+        cv2.destroyAllWindows()
+        
+        if calibration_data:
+            # Calculate average neutral ratios
+            self.neutral_ratios = {
+                'eye_aspect_ratio': np.mean([d['eye_aspect_ratio'] for d in calibration_data]),
+                'mouth_aspect_ratio': np.mean([d['mouth_aspect_ratio'] for d in calibration_data]),
+                'eyebrow_distance': np.mean([d['eyebrow_distance'] for d in calibration_data])
+            }
+            self.calibrated = True
+            print("✅ Calibration complete!")
+            print(f"📊 Neutral ratios: {self.neutral_ratios}")
+            return True
+        else:
+            print("❌ Calibration failed - no face detected")
+            return False
+    
+    def detect_emotion_from_ratios(self, current_ratios):
+        """Detect emotion based on facial ratios compared to neutral baseline"""
+        if not self.calibrated or not current_ratios:
+            return 'neutral'
+        
+        # Calculate deviations from neutral
+        ear_diff = current_ratios['eye_aspect_ratio'] - self.neutral_ratios['eye_aspect_ratio']
+        mar_diff = current_ratios['mouth_aspect_ratio'] - self.neutral_ratios['mouth_aspect_ratio']
+        eyebrow_diff = current_ratios['eyebrow_distance'] - self.neutral_ratios['eyebrow_distance']
+        
+        # Emotion detection logic
+        emotion_scores = {
+            'positive': 0,
+            'negative': 0,
+            'neutral': 0
+        }
+        
+        # Happy indicators: mouth wider/higher, eyes smaller (smiling), eyebrows up
+        if mar_diff > 0.02:  # Mouth more open/wide
+            emotion_scores['positive'] += 2
+        if ear_diff < -0.02:  # Eyes smaller (squinting from smiling)
+            emotion_scores['positive'] += 1
+        if eyebrow_diff > 2:  # Eyebrows raised
+            emotion_scores['positive'] += 1
+        
+        # Sad indicators: mouth turned down, eyes droopy, eyebrows down
+        if mar_diff < -0.01:  # Mouth smaller/turned down
+            emotion_scores['negative'] += 1
+        if ear_diff > 0.02:  # Eyes more open (wide-eyed surprise or sadness)
+            emotion_scores['negative'] += 1
+        if eyebrow_diff < -2:  # Eyebrows lowered (frowning)
+            emotion_scores['negative'] += 2
+        
+        # Determine dominant emotion
+        max_score = max(emotion_scores.values())
+        if max_score < 1:
+            return 'neutral'
+        
+        detected_emotion = max(emotion_scores, key=emotion_scores.get)
+        return detected_emotion
+    
+    def smooth_mood_detection(self, current_mood):
+        """Smooth mood detection over time to avoid jittery results"""
+        self.mood_history.append(current_mood)
+        
+        # Get most common mood in recent history
+        mood_counts = Counter(self.mood_history)
+        most_common_mood = mood_counts.most_common(1)[0][0]
+        
+        # Only change mood if it's been consistent for several frames
+        if len(self.mood_history) >= 15:  # Half second at 30fps
+            recent_moods = list(self.mood_history)[-15:]
+            if recent_moods.count(most_common_mood) >= 10:  # 2/3 majority
+                self.last_stable_mood = most_common_mood
+        
+        return self.last_stable_mood
+    
+    def detect_mood_realtime(self, duration=10, camera_url='http://10.0.0.164:8080/video'):
+        """Real-time mood detection from webcam"""
+        if not self.calibrated:
+            print("❌ Please calibrate first using calibrate_neutral_face()")
+            return None
+        
+        print(f"🎥 Starting real-time mood detection for {duration} seconds...")
+        print("Press 'q' to quit early")
+        
+        cap = cv2.VideoCapture(camera_url)
+        start_time = time.time()
+        mood_samples = []
+        
+        while time.time() - start_time < duration:
+            ret, frame = cap.read()
+            if not ret:
+                continue
+            
+            # Flip frame horizontally (mirror effect)
+            frame = cv2.flip(frame, 1)
+            
+            landmarks = self.get_facial_landmarks(frame)
+            current_mood = 'neutral'
+            
+            if landmarks:
+                ratios = self.calculate_facial_ratios(landmarks)
+                if ratios:
+                    detected_emotion = self.detect_emotion_from_ratios(ratios)
+                    current_mood = self.smooth_mood_detection(detected_emotion)
+                    mood_samples.append(current_mood)
+                
+                # Draw landmarks on face (optional - for debugging)
+                for i, (x, y) in enumerate(landmarks):
+                    if i in self.landmark_indices['mouth'][:8]:  # Just show mouth landmarks
+                        cv2.circle(frame, (x, y), 1, (0, 255, 0), -1)
+            
+            # Display current mood and countdown
+            remaining = int(duration - (time.time() - start_time))
+            cv2.putText(frame, f"Mood: {current_mood.upper()}", (50, 50), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 255), 2)
+            cv2.putText(frame, f"Time: {remaining}s", (50, 100), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2)
+            cv2.putText(frame, "Press 'q' to finish early", (50, 130), 
+                       cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1)
+            
+            cv2.imshow('Mood Detection', frame)
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+        
+        cap.release()
+        cv2.destroyAllWindows()
+        
+        if mood_samples:
+            # Return most common detected mood
+            final_mood = Counter(mood_samples).most_common(1)[0][0]
+            confidence = mood_samples.count(final_mood) / len(mood_samples) * 100
+            
+            print(f"✅ Detection complete!")
+            print(f"🎯 Detected mood: {final_mood} (confidence: {confidence:.1f}%)")
+            
+            return {
+                'mood': final_mood,
+                'confidence': confidence,
+                'samples': len(mood_samples),
+                'mood_distribution': dict(Counter(mood_samples))
+            }
+        
+        return None
+    
+    def convert_to_music_params(self, mood_result):
+        """Convert facial mood detection to music parameters"""
+        if not mood_result:
+            return {'mood': 'neutral', 'tempo': 90, 'key': 'major'}
+        
+        mood = mood_result['mood']
+        confidence = mood_result.get('confidence', 50)
+        
+        # Map facial emotions to music parameters
+        mood_mapping = {
+            'positive': {
+                'mood': 'positive',
+                'tempo': min(140, 90 + int(confidence * 0.5)),  # Higher confidence = faster tempo
+                'key': 'major'
+            },
+            'negative': {
+                'mood': 'negative', 
+                'tempo': max(50, 90 - int(confidence * 0.4)),   # Higher confidence = slower tempo
+                'key': 'minor'
+            },
+            'neutral': {
+                'mood': 'neutral',
+                'tempo': 90,
+                'key': 'major'
+            }
+        }
+        
+        return mood_mapping.get(mood, mood_mapping['neutral'])

@@ -1,0 +1,15 @@
+opencv-python
+librosa
+soundfile
+pretty_midi
+mido
+tensorflow
+numpy
+scikit-learn
+transformers
+torch
+nltk
+flask
+flask-socketio
+pygame
+mediapipe
